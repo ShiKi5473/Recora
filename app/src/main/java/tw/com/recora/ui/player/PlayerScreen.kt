@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
@@ -434,6 +435,20 @@ fun PlayerScreen(
         }
     }
 
+    /** 用目前這個畫面（違規的那一刻）到檢舉 App 建立案件。 */
+    fun reportViolation() {
+        val position = player.currentPosition
+        player.pause()
+        val gps = gpsAt(position)
+        val at = resolveMomentRecordedAt(startedAt, position, gps)
+        when (openTrafficReport(context, Uri.parse(current.url), position, at, gps)) {
+            TrafficReportLaunchResult.OPENED -> Unit
+            TrafficReportLaunchResult.VIDEO_UNAVAILABLE -> toast("無法讀取這段影片，可能已被移除")
+            TrafficReportLaunchResult.NOT_INSTALLED ->
+                toast(if (openTrafficReportDownload(context)) "請先安裝「臺中交通檢舉小幫手」" else "找不到「臺中交通檢舉小幫手」")
+        }
+    }
+
     // 全螢幕：轉橫向並隱藏狀態列 / 導覽列；離開畫面時還原
     var fullscreen by rememberSaveable { mutableStateOf(false) }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
@@ -617,6 +632,7 @@ fun PlayerScreen(
                             canDelete = current.isDeletable,
                             hasGps = hasGpsFix,
                             onShare = { shareMedia(context, listOf(Uri.parse(current.url)), "video/*") },
+                            onReport = ::reportViolation,
                             onDownload = ::downloadCurrent,
                             onDelete = { pendingDelete = current },
                             onOpenMap = ::openMap,
@@ -750,7 +766,7 @@ private fun mediaItem(item: PlayItem): MediaItem = MediaItem.Builder().setUri(it
 private fun gpsLabel(p: GpsPoint?): String =
     if (p == null || !p.fix) "GPS 未定位" else String.format(Locale.US, "%.0f km/h  %.5f, %.5f", p.speedKmh, p.latitude, p.longitude)
 
-/** 標題列右邊的「更多」：分享（手機上的檔案）、加入下載（記錄器上的檔案）、GPS（開地圖、分享軌跡）、刪除。 */
+/** 標題列右邊的「更多」：分享與交通違規檢舉（手機上的檔案）、加入下載（記錄器上的檔案）、GPS（開地圖、分享軌跡）、刪除。 */
 @Composable
 private fun MoreMenu(
     canShare: Boolean,
@@ -758,6 +774,7 @@ private fun MoreMenu(
     canDelete: Boolean,
     hasGps: Boolean,
     onShare: () -> Unit,
+    onReport: () -> Unit,
     onDownload: () -> Unit,
     onDelete: () -> Unit,
     onOpenMap: () -> Unit,
@@ -775,6 +792,11 @@ private fun MoreMenu(
                     text = { Text("分享") },
                     leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null) },
                     onClick = { open = false; onShare() },
+                )
+                DropdownMenuItem(
+                    text = { Text("交通違規檢舉") },
+                    leadingIcon = { Icon(Icons.Filled.Flag, contentDescription = null) },
+                    onClick = { open = false; onReport() },
                 )
             }
             if (canDownload) {
