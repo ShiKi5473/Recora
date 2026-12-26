@@ -3,9 +3,15 @@ package tw.com.recora.ui.editor
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
+import android.view.LayoutInflater
+import android.view.ViewOutlineProvider
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -70,8 +76,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -96,6 +106,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import tw.com.recora.AppContainer
 import tw.com.recora.BuildConfig
+import tw.com.recora.R
 import tw.com.recora.data.AppSettings
 import tw.com.recora.data.Camera
 import tw.com.recora.data.DiagLog
@@ -108,7 +119,9 @@ import tw.com.recora.data.gps.GpsTrack
 import tw.com.recora.data.gps.LocalGps
 import tw.com.recora.data.gps.NovatekGps
 import tw.com.recora.ui.Formats
+import tw.com.recora.ui.common.ZoomState
 import tw.com.recora.ui.common.captureFrame
+import tw.com.recora.ui.common.zoomGestures
 import tw.com.recora.ui.player.dashcamPlayer
 import tw.com.recora.ui.player.playbackErrorMessage
 import tw.com.recora.ui.player.probeDurationMs
@@ -267,9 +280,15 @@ fun EditorScreen(
     // 匯出中離開會取消匯出，先確認
     BackHandler(enabled = exporting) { confirmLeave = true }
 
+    // 雙指放大影片（確認車牌細節）；換檔時還原
+    val zoom = remember { ZoomState() }
+    LaunchedEffect(uri) { zoom.reset() }
+    zoom.contentSize = { playerView?.videoSurfaceView?.let { IntSize(it.width, it.height) } ?: IntSize.Zero }
+
     fun screenshot() {
         val current = segments.getOrNull(player.currentMediaItemIndex)?.title ?: title
-        captureFrame(container, playerView, player, current, scope) { msg -> scope.launch { snackbar.showSnackbar(msg) } }
+        val crop = if (settings.screenshotVisibleArea && zoom.isZoomed) zoom.visibleRect() else null
+        captureFrame(container, playerView, player, current, scope, crop) { msg -> scope.launch { snackbar.showSnackbar(msg) } }
     }
 
     /** 微調：暫停後把播放位置往前／後移，再用「設為起點／終點」。 */
@@ -524,16 +543,65 @@ fun EditorScreen(
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState())) {
-            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
+            Box(
+                Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black).clipToBounds()
+                    // 底部留給 PlayerView 內建進度條，避免拖曳進度時誤觸平移
+                    .zoomGestures(zoom, PointerEventPass.Initial) { pos, size -> pos.y > size.height * 0.78f }
+                    // 用 Initial pass 偵測雙擊：PlayerView（useController = true）會在 Main pass 吃掉點擊事件
+                    .pointerInput(zoom) {
+                        var lastTapTime = 0L
+                        var lastTapPos = androidx.compose.ui.geometry.Offset.Zero
+                        val timeoutMs = viewConfiguration.doubleTapTimeoutMillis
+                        val slopPx = viewConfiguration.touchSlop * 2f
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            if (down.position.y > size.height * 0.78f) return@awaitEachGesture
+                            val up = waitForUpOrCancellation(pass = PointerEventPass.Initial) ?: return@awaitEachGesture
+                            val now = SystemClock.uptimeMillis()
+                            val dist = (up.position - lastTapPos).getDistance()
+                            if (lastTapTime > 0L && now - lastTapTime <= timeoutMs && dist <= slopPx) {
+                                zoom.toggle(up.position)
+                                lastTapTime = 0L
+                            } else {
+                                lastTapTime = now
+                                lastTapPos = up.position
+                            }
+                        }
+                    },
+            ) {
                 AndroidView(
                     factory = { ctx ->
-                        PlayerView(ctx).apply {
+                        (LayoutInflater.from(ctx).inflate(R.layout.player_view_texture, null) as PlayerView).apply {
                             this.player = player
                             setShowSubtitleButton(false)
                             playerView = this
+                            // 防止放大後的 TextureView 溢出 PlayerView 蓋到下方版面
+                            clipChildren = true
+                            clipToPadding = true
+                            clipToOutline = true
+                            outlineProvider = ViewOutlineProvider.BOUNDS
+                        }
+                    },
+                    update = {
+                        it.videoSurfaceView?.apply {
+                            scaleX = zoom.scale
+                            scaleY = zoom.scale
+                            translationX = zoom.offset.x
+                            translationY = zoom.offset.y
                         }
                     },
                     modifier = Modifier.fillMaxSize(),
+                )
+                Text(
+                    text = if (zoom.isZoomed) String.format(Locale.US, "%.1f× 還原", zoom.scale) else "雙指／點兩下放大",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .background(Color.Black.copy(alpha = 0.55f), MaterialTheme.shapes.extraSmall)
+                        .then(if (zoom.isZoomed) Modifier.clickable { zoom.reset() } else Modifier)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             }
             Column(Modifier.padding(16.dp).animateContentSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {

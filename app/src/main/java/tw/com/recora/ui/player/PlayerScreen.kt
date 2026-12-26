@@ -55,11 +55,13 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -132,6 +134,7 @@ import tw.com.recora.ui.common.rememberDashcamGrant
 import tw.com.recora.ui.common.rememberMediaDeleter
 import tw.com.recora.ui.common.shareMedia
 import tw.com.recora.ui.common.zoomGestures
+import java.time.LocalDateTime
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -435,17 +438,45 @@ fun PlayerScreen(
         }
     }
 
-    /** 用目前這個畫面（違規的那一刻）到檢舉 App 建立案件。 */
-    fun reportViolation() {
-        val position = player.currentPosition
-        player.pause()
-        val gps = gpsAt(position)
-        val at = resolveMomentRecordedAt(startedAt, position, gps)
-        when (openTrafficReport(context, Uri.parse(current.url), position, at, gps)) {
+    var reportLensPrompt by remember { mutableStateOf<ReportLensPrompt?>(null) }
+
+    fun launchTrafficReport(videos: List<Uri>, position: Long, at: LocalDateTime?, gpsPoint: GpsPoint?) {
+        when (openTrafficReport(context, videos, position, at, gpsPoint)) {
             TrafficReportLaunchResult.OPENED -> Unit
+            TrafficReportLaunchResult.OPENED_SINGLE_FALLBACK ->
+                toast("檢舉 App 版本較舊，僅帶入第 1 支影片，建議更新檢舉 App")
             TrafficReportLaunchResult.VIDEO_UNAVAILABLE -> toast("無法讀取這段影片，可能已被移除")
             TrafficReportLaunchResult.NOT_INSTALLED ->
                 toast(if (openTrafficReportDownload(context)) "請先安裝「臺中交通檢舉小幫手」" else "找不到「臺中交通檢舉小幫手」")
+        }
+    }
+
+    /** 用目前這個畫面（違規的那一刻）到檢舉 App 建立案件；若手機上有另一鏡頭同段影片，讓使用者選擇要帶哪幾支。 */
+    fun reportViolation() {
+        val position = player.currentPosition
+        player.pause()
+        val gpsPoint = gpsAt(position)
+        val at = resolveMomentRecordedAt(startedAt, position, gpsPoint)
+        val currentUri = Uri.parse(current.url)
+        scope.launch {
+            val otherName = FileNames.counterpartName(current.title)
+            val otherUrl = otherName?.let { sources.localCopy(it) }
+            if (otherUrl == null) {
+                launchTrafficReport(listOf(currentUri), position, at, gpsPoint)
+            } else {
+                val isRear = FileNames.cameraOfName(current.title) == Camera.Rear
+                reportLensPrompt = ReportLensPrompt(
+                    positionMs = position,
+                    recordedAt = at,
+                    gps = gpsPoint,
+                    currentUri = currentUri,
+                    currentLabel = if (isRear) "後鏡頭" else "前鏡頭",
+                    currentTitle = current.title,
+                    otherUri = Uri.parse(otherUrl),
+                    otherLabel = if (isRear) "前鏡頭" else "後鏡頭",
+                    otherTitle = otherName,
+                )
+            }
         }
     }
 
@@ -731,6 +762,57 @@ fun PlayerScreen(
                     Text("${item.title}\n$detail")
                 }
             }
+            reportLensPrompt?.let { p ->
+                AlertDialog(
+                    onDismissRequest = { reportLensPrompt = null },
+                    title = { Text("選擇要帶入檢舉 App 的影片") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("偵測到手機上有同一時段的${p.otherLabel}影片，請選擇要附上的鏡頭：")
+                            OutlinedButton(
+                                onClick = {
+                                    reportLensPrompt = null
+                                    launchTrafficReport(listOf(p.currentUri), p.positionMs, p.recordedAt, p.gps)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("只帶${p.currentLabel}（${p.currentTitle}）")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    reportLensPrompt = null
+                                    scope.launch {
+                                        val effectiveGps = p.gps?.takeIf { it.fix }
+                                            ?: LocalGps.read(context, p.otherUri.toString())?.pointForPosition(p.positionMs)
+                                            ?: p.gps
+                                        val effectiveAt = p.recordedAt
+                                            ?: resolveMomentRecordedAt(null, p.positionMs, effectiveGps)
+                                        launchTrafficReport(listOf(p.otherUri), p.positionMs, effectiveAt, effectiveGps)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("改帶${p.otherLabel}（${p.otherTitle}）")
+                            }
+                            Button(
+                                onClick = {
+                                    reportLensPrompt = null
+                                    launchTrafficReport(listOf(p.currentUri, p.otherUri), p.positionMs, p.recordedAt, p.gps)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("前後鏡頭都帶（2 支影片）")
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { reportLensPrompt = null }) {
+                            Text("取消")
+                        }
+                    },
+                )
+            }
         }
         val track = gps
         if (mapShown && track != null) {
@@ -761,6 +843,18 @@ private const val CONTROLS_HIDE_MS = 3_000L
 private const val SCRUB_SEEK_INTERVAL_MS = 200L
 
 private fun mediaItem(item: PlayItem): MediaItem = MediaItem.Builder().setUri(item.url).setMediaId(item.url).build()
+
+private data class ReportLensPrompt(
+    val positionMs: Long,
+    val recordedAt: LocalDateTime?,
+    val gps: GpsPoint?,
+    val currentUri: Uri,
+    val currentLabel: String,
+    val currentTitle: String,
+    val otherUri: Uri,
+    val otherLabel: String,
+    val otherTitle: String,
+)
 
 /** 標題下的 GPS：時速與座標；那一秒沒有定位時說明。 */
 private fun gpsLabel(p: GpsPoint?): String =
